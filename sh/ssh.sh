@@ -3,7 +3,8 @@
 # ssh.sh - Install GitHub SSH public keys and harden sshd on Debian/Ubuntu.
 #
 #   * fetches https://github.com/<user>.keys into ~/.ssh/authorized_keys
-#   * enables public key auth and disables password auth
+#   * enables public key auth
+#   * optionally disables password auth (asked interactively, default: no)
 #   * validates the config and restarts the SSH service
 #
 # Source: https://github.com/TBXark/tbxark.github.io/blob/master/ssh.sh
@@ -18,7 +19,7 @@ readonly KEYS_URL_BASE="https://github.com"
 
 usage() {
   cat <<'EOF'
-Install your GitHub SSH keys and disable password login (Debian/Ubuntu).
+Install your GitHub SSH keys and optionally disable password login (Debian/Ubuntu).
 
 USAGE
   curl -fsSL https://www.tbxark.com/ssh.sh | sudo bash -s -- <github-user> [system-user]
@@ -34,15 +35,24 @@ OPTIONS
   -t, --target <name>   Same as [system-user]
   -n, --dry-run         Print the planned changes without applying them
   -r, --replace         Overwrite authorized_keys instead of appending
-  -y, --yes             Skip the confirmation prompt
+  -p, --disable-password
+                        Disable password login without asking
+  -k, --keep-password   Keep password login without asking
+  -y, --yes             Answer yes to every prompt, which includes disabling
+                        password login unless --keep-password is given
   -h, --help            Show this help
 
+Without -p, -k or -y the script asks "Disable password login? [y/N]".
+With no terminal to ask on (CI, cloud-init) password login is kept.
+
 ENVIRONMENT
-  GITHUB_USER, TARGET_USER, DRY_RUN=1, REPLACE_KEYS=1, ASSUME_YES=1
+  GITHUB_USER, TARGET_USER, DRY_RUN=1, REPLACE_KEYS=1, ASSUME_YES=1,
+  DISABLE_PASSWORD=1|0
 
 EXAMPLES
   curl -fsSL https://www.tbxark.com/ssh.sh | sudo bash -s -- tbxark
   curl -fsSL https://www.tbxark.com/ssh.sh | sudo bash -s -- tbxark deploy -y
+  curl -fsSL https://www.tbxark.com/ssh.sh | sudo bash -s -- tbxark --keep-password
   curl -fsSL https://www.tbxark.com/ssh.sh | sudo bash -s -- tbxark --dry-run
 EOF
 }
@@ -64,6 +74,8 @@ TARGET_USER="${TARGET_USER:-}"
 DRY_RUN="${DRY_RUN:-0}"
 REPLACE_KEYS="${REPLACE_KEYS:-0}"
 ASSUME_YES="${ASSUME_YES:-0}"
+# 1 = disable password login, 0 = keep it, empty = ask
+DISABLE_PASSWORD="${DISABLE_PASSWORD:-}"
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
@@ -72,6 +84,8 @@ while [[ $# -gt 0 ]]; do
     -t|--target)  TARGET_USER="${2:-}"; shift 2 ;;
     -n|--dry-run) DRY_RUN=1; shift ;;
     -r|--replace) REPLACE_KEYS=1; shift ;;
+    -p|--disable-password) DISABLE_PASSWORD=1; shift ;;
+    -k|--keep-password)    DISABLE_PASSWORD=0; shift ;;
     -y|--yes)     ASSUME_YES=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; POSITIONAL+=("$@"); break ;;
@@ -90,6 +104,10 @@ if [[ -z "$GH_USER" ]]; then
 fi
 [[ "$GH_USER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]] \
   || die "invalid GitHub username: $GH_USER"
+case "$DISABLE_PASSWORD" in
+  ""|0|1) ;;
+  *) die "DISABLE_PASSWORD must be 1 or 0, got: $DISABLE_PASSWORD" ;;
+esac
 
 # --------------------------------------------------------------- environment
 
@@ -115,28 +133,56 @@ TARGET_GROUP="$(id -gn "$TARGET_USER")"
 
 readonly SSHD_CONFIG=/etc/ssh/sshd_config
 readonly SSHD_CONFIG_D=/etc/ssh/sshd_config.d
-# sshd keeps the FIRST value it sees for a keyword, the Include line sits at the
-# top of sshd_config, and drop-ins are read in lexical order. The 00- prefix
-# therefore wins over stock files such as 50-cloud-init.conf.
-readonly DROPIN="$SSHD_CONFIG_D/00-harden-auth.conf"
 readonly STAMP="$(date +%Y%m%d%H%M%S)"
+
+# stdin is the curl pipe, so questions are asked on the terminal directly.
+# /dev/tty can exist without being openable (no controlling terminal), so try it.
+have_tty() { [[ -r /dev/tty ]] && { : < /dev/tty; } 2>/dev/null; }
+
+# Anything other than y/yes counts as no.
+ask_yes_no() {
+  local reply=""
+  printf '%s  ?%s   %s [y/N] ' "$YLW" "$RST" "$1" >&2
+  read -r reply < /dev/tty || reply=""
+  case "$reply" in
+    [yY]|[yY][eE][sS]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 log "GitHub keys : ${KEYS_URL_BASE}/${GH_USER}.keys"
 log "Local user  : $TARGET_USER ($TARGET_HOME)"
-log "Result      : public key login enabled, password login disabled"
+
+if [[ -z "$DISABLE_PASSWORD" ]]; then
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    DISABLE_PASSWORD=1
+  elif have_tty; then
+    if ask_yes_no "Disable password login?"; then DISABLE_PASSWORD=1; else DISABLE_PASSWORD=0; fi
+  else
+    warn "no terminal available, keeping password login (pass --disable-password to turn it off)"
+    DISABLE_PASSWORD=0
+  fi
+fi
+readonly DISABLE_PASSWORD
+
+# sshd keeps the FIRST value it sees for a keyword, the Include line sits at the
+# top of sshd_config, and drop-ins are read in lexical order. The 00- prefix
+# therefore wins over stock files such as 50-cloud-init.conf.
+# Each mode owns its own file, so a later run that keeps password login never
+# rewrites (and silently undoes) an earlier run that disabled it.
+if [[ "$DISABLE_PASSWORD" == "1" ]]; then
+  readonly DROPIN="$SSHD_CONFIG_D/00-harden-auth.conf"
+  log "Result      : public key login enabled, password login disabled"
+else
+  readonly DROPIN="$SSHD_CONFIG_D/00-pubkey-auth.conf"
+  log "Result      : public key login enabled, password login left as it is"
+fi
 [[ "$DRY_RUN" == "1" ]] && warn "dry run: nothing will be written" || true
 
 if [[ "$DRY_RUN" != "1" && "$ASSUME_YES" != "1" ]]; then
-  # stdin is the curl pipe, so ask on the terminal directly; if there is no
-  # terminal (CI, cloud-init) just continue.
-  if [[ -r /dev/tty ]]; then
-    printf '%s  ?%s   Continue? [y/N] ' "$YLW" "$RST" >&2
-    reply=""
-    read -r reply < /dev/tty || reply=""
-    case "$reply" in
-      [yY]|[yY][eE][sS]) ;;
-      *) die "aborted" ;;
-    esac
+  # if there is no terminal (CI, cloud-init) just continue.
+  if have_tty; then
+    ask_yes_no "Continue?" || die "aborted"
   else
     warn "no terminal available, continuing without confirmation"
   fi
@@ -205,8 +251,8 @@ else
   log "adding $added new key(s), the rest were already present"
 fi
 
-# safety gate: never disable passwords with an empty authorized_keys
-[[ -s "$MERGED" ]] || die "authorized_keys would be empty; refusing to disable password login"
+# safety gate: never go on (least of all disable passwords) with an empty authorized_keys
+[[ -s "$MERGED" ]] || die "authorized_keys would be empty; refusing to continue"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   log "[dry-run] would write $AUTH_KEYS:"
@@ -222,8 +268,31 @@ fi
 
 # ------------------------------------------------- 3. sshd configuration
 
-DIRECTIVES=(PasswordAuthentication PubkeyAuthentication ChallengeResponseAuthentication
-            KbdInteractiveAuthentication PermitEmptyPasswords AuthenticationMethods)
+# Directives this run takes over; existing occurrences are commented out.
+# When password login is kept, only public key auth is touched.
+if [[ "$DISABLE_PASSWORD" == "1" ]]; then
+  DIRECTIVES=(PasswordAuthentication PubkeyAuthentication ChallengeResponseAuthentication
+              KbdInteractiveAuthentication PermitEmptyPasswords AuthenticationMethods)
+else
+  DIRECTIVES=(PubkeyAuthentication)
+fi
+
+# Installing for root also requires root logins to be permitted.
+ROOT_LOGIN_LINE=""
+if [[ "$TARGET_USER" == "root" ]]; then
+  if [[ "$DISABLE_PASSWORD" == "1" ]]; then
+    ROOT_LOGIN_LINE="PermitRootLogin prohibit-password"
+  else
+    # Keep whatever root can do today; only open key login when root is
+    # locked out entirely, since the installed keys would be useless otherwise.
+    root_login="$("$SSHD_BIN" -T 2>/dev/null | awk '$1 == "permitrootlogin" { print $2; exit }' || true)"
+    if [[ "$root_login" == "no" ]]; then
+      ROOT_LOGIN_LINE="PermitRootLogin prohibit-password"
+      DIRECTIVES+=(PermitRootLogin)
+      warn "PermitRootLogin is 'no'; switching it to 'prohibit-password' so the keys can be used"
+    fi
+  fi
+fi
 
 comment_out() {
   local file="$1" d found=0 pattern tmp
@@ -265,13 +334,15 @@ if grep -qiE '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d/' "$SSHD_CONFIG" 
   USE_DROPIN=1
   shopt -s nullglob
   for f in "$SSHD_CONFIG_D"/*.conf; do
-    [[ "$f" == "$DROPIN" ]] && continue
+    # never rewrite the files this script generates
+    case "$f" in "$SSHD_CONFIG_D"/00-harden-auth.conf|"$SSHD_CONFIG_D"/00-pubkey-auth.conf) continue ;; esac
     comment_out "$f"
   done
   shopt -u nullglob
 fi
 
-DROPIN_CONTENT="# Generated by ${PROG} at ${STAMP}
+if [[ "$DISABLE_PASSWORD" == "1" ]]; then
+  DROPIN_CONTENT="# Generated by ${PROG} at ${STAMP}
 # Public key authentication on, password authentication off.
 PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2
@@ -281,9 +352,15 @@ KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 UsePAM yes
 "
-# Installing for root also requires root logins to be permitted (keys only).
-if [[ "$TARGET_USER" == "root" ]]; then
-  DROPIN_CONTENT+="PermitRootLogin prohibit-password
+else
+  DROPIN_CONTENT="# Generated by ${PROG} at ${STAMP}
+# Public key authentication on, password authentication left as configured.
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2
+"
+fi
+if [[ -n "$ROOT_LOGIN_LINE" ]]; then
+  DROPIN_CONTENT+="$ROOT_LOGIN_LINE
 "
 fi
 
@@ -370,6 +447,9 @@ ok "Done. Effective authentication settings:"
   | grep -iE '^(passwordauthentication|pubkeyauthentication|permitrootlogin|kbdinteractiveauthentication|permitemptypasswords|authorizedkeysfile) ' \
   | sed 's/^/      /'
 echo
+if [[ "$DISABLE_PASSWORD" != "1" ]]; then
+  log "Password login was left as it is; once key login works, re-run with --disable-password to turn it off."
+fi
 warn "Verify from a SECOND terminal before closing this session:"
 printf '        ssh %s@<server-ip>\n' "$TARGET_USER"
 warn "If login fails, roll back from this session with:"

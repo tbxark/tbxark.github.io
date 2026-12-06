@@ -24,11 +24,17 @@ the login shell), `-R` (keep the existing `~/.zshrc`), `-U <url>` / `-f <path>`
 
 ## ssh.sh
 
-Installs your GitHub public keys and disables password login.
+Installs your GitHub public keys and enables public key login. Disabling
+password login is optional: the script asks `Disable password login? [y/N]`
+and keeps it unless you answer `y`.
 
 ```sh
 curl -fsSL https://www.tbxark.com/sh/ssh.sh | sudo bash -s -- <github-user>
 ```
+
+Useful flags: `-p` (disable password login without asking), `-k` (keep it
+without asking), `-y` (yes to every prompt, which disables password login
+unless `-k` is given), `-n` (dry run), `-r` (replace `authorized_keys`).
 
 Keep your current SSH session open until you have verified key-based login from
 a second terminal. Run with `-h` for the full list of options.
